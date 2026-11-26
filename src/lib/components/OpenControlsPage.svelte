@@ -75,8 +75,10 @@
 
   // Status chip on the now-playing card: what the filter is doing, in one
   // word, without needing to read the sentence underneath.
+  let isMuteFiring = $derived(firing === "mute" || firing === "auto-muted");
+  let isSkipFiring = $derived(firing === "skip" || firing === "auto-skipped");
   let shieldState = $derived(
-    firing === "mute" ? "mute" : firing === "skip" ? "skip" : filterState.filterEnabled ? "on" : "off",
+    isMuteFiring ? "mute" : isSkipFiring ? "skip" : filterState.filterEnabled ? "on" : "off",
   );
   let shieldLabel = $derived(
     shieldState === "mute"
@@ -96,9 +98,9 @@
     if (!p || !filterState.filterSummary) return null;
     if (firing) {
       return {
-        action: firing,
+        action: isMuteFiring ? "mute" : "skip",
         badge: "NOW",
-        title: `${firing === "mute" ? "Muting" : "Skipping"} — ${p.filter_category}`,
+        title: `${isMuteFiring ? "Muting" : "Skipping"} — ${p.filter_category}`,
         sub: "Back to normal when this cue ends",
       };
     }

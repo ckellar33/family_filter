@@ -43,28 +43,18 @@ const FILTER_ENABLED_STORE: &str = "filter_enabled.store";
 /// no risk of compounding overshoot from retrying.
 const SKIP_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 
-/// How far ahead of a cue's real `[start, end)` to treat it as active, so
-/// the *actual* audible mute/skip -- which only lands after this app
-/// notices the crossing (next poll tick, see +page.svelte) and the device
-/// round-trips the command -- lands close to the cue's true boundary
-/// instead of visibly after it. Applied by shifting the position `evaluate`
-/// looks cues up against *forward* by this much (equivalent to shifting the
-/// whole cue window earlier), so it pulls in both edges: a mute engages
-/// this much before `start` (compensating for the detection+dispatch delay
-/// eating into the audible mute) *and* releases -- or a skip dispatches --
-/// this much before `end` too, rather than only ever firing early on entry
-/// and staying muted needlessly long past the real exit.
-///
-/// 0.15s comfortably covers the current 100ms poll interval plus a typical
-/// local-network command round trip; tune this alongside that interval if
-/// either changes (was 0.3s covering a 250ms poll). Deliberately a fixed
-/// margin rather than something per-cue -- the delay it's compensating for
-/// comes from this app's own polling/transport, not from anything about a
-/// specific cue, so one value covers every cue the same way. Doesn't apply
-/// to the raw `start`/`end` shown to the frontend (`CueStatus`) or to the
-/// exact position a skip seeks to (`cue.end`, unchanged) -- only to *when*
-/// evaluate decides a cue is in effect.
-const PRE_ROLL: f64 = 0.15;
+/// How far ahead of a mute cue's real `start` to send `Mute`, compensating
+/// for heartbeat tick delay + MRP/Companion dispatch + Apple TV + CEC/IR +
+/// TV audio path latency so the audible mute lands on time instead of late.
+const MUTE_LEAD: f64 = 0.5;
+
+/// How far ahead of a mute cue's real `end` to send `Unmute`. Smaller than
+/// `MUTE_LEAD` so mutes don't release noticeably early while still covering
+/// dispatch + CEC latency.
+const MUTE_RELEASE_LEAD: f64 = 0.3;
+
+/// How far ahead of a skip cue's real `start` to dispatch `Seek(cue.end)`.
+const SKIP_LEAD: f64 = 0.15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -405,17 +395,59 @@ impl MediaEntry {
             && !disabled_cues.contains(&(title, service, idx))
     }
 
-    /// The cue containing `pos` (`start <= pos < end`), if any, that's also
-    /// currently enabled (see `cue_enabled`).
-    fn cue_at(
+    /// Whether a mute cue is active at `pos` under asymmetric lead margins
+    /// (`MUTE_LEAD` on entry, `MUTE_RELEASE_LEAD` on exit).
+    fn mute_cue_is_active_at(
+        &self,
+        idx: usize,
+        cue: &Cue,
+        pos: f64,
+        disabled_categories: &HashSet<String>,
+        disabled_cues: &HashSet<CueKey>,
+    ) -> bool {
+        cue.action == CueAction::Mute
+            && (pos + MUTE_LEAD) >= cue.start
+            && (pos + MUTE_RELEASE_LEAD) < cue.end
+            && self.cue_enabled(idx, cue, disabled_categories, disabled_cues)
+    }
+
+    /// The enabled mute cue active at `pos`, if any. Looked up independently
+    /// of `skip_cue_at` so an overlapping skip cue never shadows a mute cue
+    /// (and vice versa). When `currently_muted` is already active, keeps that
+    /// index rather than switching to a different overlapping mute cue.
+    fn mute_cue_at(
+        &self,
+        pos: f64,
+        disabled_categories: &HashSet<String>,
+        disabled_cues: &HashSet<CueKey>,
+        currently_muted: Option<usize>,
+    ) -> Option<(usize, &Cue)> {
+        if let Some(curr) = currently_muted {
+            if let Some(cue) = self.cues.get(curr) {
+                if self.mute_cue_is_active_at(curr, cue, pos, disabled_categories, disabled_cues) {
+                    return Some((curr, cue));
+                }
+            }
+        }
+        self.cues.iter().enumerate().find(|(idx, c)| {
+            self.mute_cue_is_active_at(*idx, c, pos, disabled_categories, disabled_cues)
+        })
+    }
+
+    /// The enabled skip cue containing `pos + SKIP_LEAD` (`start <= p < end`),
+    /// looked up independently of `mute_cue_at` so overlapping mute and skip
+    /// cues never shadow each other.
+    fn skip_cue_at(
         &self,
         pos: f64,
         disabled_categories: &HashSet<String>,
         disabled_cues: &HashSet<CueKey>,
     ) -> Option<(usize, &Cue)> {
+        let p = pos + SKIP_LEAD;
         self.cues.iter().enumerate().find(|(idx, c)| {
-            c.start <= pos
-                && pos < c.end
+            c.action == CueAction::Skip
+                && c.start <= p
+                && p < c.end
                 && self.cue_enabled(*idx, c, disabled_categories, disabled_cues)
         })
     }
@@ -827,6 +859,11 @@ impl FilterRuntime {
         self.muted_cue.is_some()
     }
 
+    /// Which cue index (if any) currently holds an auto-applied mute.
+    pub fn muted_cue(&self) -> Option<usize> {
+        self.muted_cue
+    }
+
     /// Drops all tracked state (matched title/service, active mute, skip
     /// cooldown). Callers are responsible for issuing an `unmute()` first if
     /// `is_muted()` was true -- this alone doesn't touch the device.
@@ -920,73 +957,53 @@ pub fn evaluate(
         return outcome;
     };
 
-    // Looked up `PRE_ROLL` seconds ahead of the real position -- see that
-    // constant's doc -- rather than against `pos` itself; everything below
-    // this point (mute/unmute transitions, skip dispatch) reacts to the
-    // shifted lookup, while `pos`/`cue.end` themselves stay real so bookkeeping
-    // (`last_position`) and the seek target are never thrown off by the margin.
-    let found = entry.cue_at(pos + PRE_ROLL, disabled_categories, disabled_cues);
+    let mute_found = entry.mute_cue_at(
+        pos,
+        disabled_categories,
+        disabled_cues,
+        runtime.muted_cue,
+    );
+    let skip_found = entry.skip_cue_at(pos, disabled_categories, disabled_cues);
 
     // Paused (or stopped/seeking/unknown) -- don't apply, re-apply, or
-    // release any cue action while playback isn't actually advancing. A cue
-    // landing exactly where playback is paused shouldn't force a mute the
-    // user won't hear anyway, and a seek must never fire while paused --
-    // that would yank position out from under a deliberate pause instead of
-    // waiting for it to resume. (This used to need a narrow exception here
-    // for a skip already in flight, back when skipping was a *relative*
-    // Companion `SkipBy` that some apps only ever honored as a fixed,
-    // much-shorter-than-requested hop -- clearing a whole cue could take
-    // several hops, each triggering the app's own auto-pause-after-seek.
-    // `FilterCommand::Seek` is an absolute MRP position command instead, so
-    // one dispatch is enough regardless of pause; nothing to continue.)
-    // Leaves any mute already engaged untouched rather than releasing it:
-    // there's nothing wrong with staying muted through a pause, and the
-    // next `evaluate` while actually playing will reapply the correct state
-    // for wherever position ends up anyway. Still records `last_position`
-    // so the catch-up pass (below, once playing again) compares against an
-    // accurate "last seen" position rather than one frozen from before the
-    // pause.
+    // release any cue action while playback isn't actually advancing.
     if !is_playing {
         runtime.last_position = Some(pos);
         return outcome;
     }
 
-    // Mute/unmute: compare the cue (if any) that *should* be holding a mute
-    // right now against the one that actually is, and transition between
-    // them. Covers entering a mute range, leaving one (including because its
-    // category or the cue itself just got disabled -- `cue_at` already
-    // excludes both, so this sees exactly the same "no cue" case as the
-    // range genuinely ending), and switching straight from one mute cue to
-    // another.
-    let desired_mute_idx =
-        found.and_then(|(idx, cue)| (cue.action == CueAction::Mute).then_some(idx));
-    if desired_mute_idx != runtime.muted_cue {
-        if runtime.muted_cue.is_some() {
-            outcome.commands.push(FilterCommand::Unmute);
-        }
-        if desired_mute_idx.is_some() {
-            let (_, cue) = found.expect("desired_mute_idx only set when found is Some");
+    // Mute/unmute: compare whether a mute cue should be holding a mute right
+    // now against whether one currently is. Crucially, transitioning straight
+    // from one mute cue (`Some(a)`) to another (`Some(b)`) keeps the mute
+    // held instead of emitting an open-loop `Unmute` + `Mute` pair (whose
+    // second toggle could be dropped/coalesced and invert the TV's state).
+    let desired_mute_idx = mute_found.map(|(idx, _)| idx);
+    match (runtime.muted_cue, desired_mute_idx) {
+        (None, Some(_)) => {
+            let (_, cue) = mute_found.expect("desired_mute_idx only Some when mute_found is Some");
             outcome.commands.push(FilterCommand::Mute);
             outcome.filter_action = Some("auto-muted");
             outcome.filter_category = Some(cue.category.clone());
         }
-        runtime.muted_cue = desired_mute_idx;
+        (Some(_), None) => {
+            outcome.commands.push(FilterCommand::Unmute);
+        }
+        (Some(_), Some(_)) | (None, None) => {}
     }
+    runtime.muted_cue = desired_mute_idx;
 
-    if let Some((idx, cue)) = found {
-        if cue.action == CueAction::Skip {
-            let should_dispatch = match runtime.last_skip {
-                Some((last_idx, at)) if last_idx == idx => {
-                    now.duration_since(at) >= SKIP_RETRY_COOLDOWN
-                }
-                _ => true,
-            };
-            if should_dispatch {
-                outcome.commands.push(FilterCommand::Seek(cue.end));
-                outcome.filter_action = Some("auto-skipped");
-                outcome.filter_category = Some(cue.category.clone());
-                runtime.last_skip = Some((idx, now));
+    if let Some((idx, cue)) = skip_found {
+        let should_dispatch = match runtime.last_skip {
+            Some((last_idx, at)) if last_idx == idx => {
+                now.duration_since(at) >= SKIP_RETRY_COOLDOWN
             }
+            _ => true,
+        };
+        if should_dispatch {
+            outcome.commands.push(FilterCommand::Seek(cue.end));
+            outcome.filter_action = Some("auto-skipped");
+            outcome.filter_category = Some(cue.category.clone());
+            runtime.last_skip = Some((idx, now));
         }
     }
 
@@ -1361,13 +1378,13 @@ mod tests {
     }
 
     #[test]
-    fn pre_roll_engages_mute_before_the_cues_real_start() {
+    fn mute_lead_engages_mute_before_the_cues_real_start() {
         let list = sample_list(); // mute cue at [10.0, 20.0)
         let mut runtime = FilterRuntime::default();
         let now = Instant::now();
 
-        // Just before the pre-roll window opens: still nothing.
-        let just_before = 10.0 - PRE_ROLL - 0.01;
+        // Just before the mute-lead window opens: still nothing.
+        let just_before = 10.0 - MUTE_LEAD - 0.01;
         let o = evaluate(
             &list,
             &mut runtime,
@@ -1382,9 +1399,8 @@ mod tests {
         assert!(o.commands.is_empty());
 
         // Just inside it: mute engages ahead of the cue's real start --
-        // compensating for detection + dispatch latency so the audible mute
-        // lands close to the true boundary instead of noticeably after it.
-        let just_after = 10.0 - PRE_ROLL + 0.01;
+        // compensating for detection + dispatch + CEC/TV latency.
+        let just_after = 10.0 - MUTE_LEAD + 0.01;
         let o = evaluate(
             &list,
             &mut runtime,
@@ -1400,7 +1416,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_roll_releases_mute_before_the_cues_real_end() {
+    fn mute_release_lead_releases_mute_before_the_cues_real_end() {
         let list = sample_list(); // mute cue at [10.0, 20.0)
         let mut runtime = FilterRuntime::default();
         let now = Instant::now();
@@ -1417,8 +1433,8 @@ mod tests {
         );
         assert!(runtime.is_muted());
 
-        // Just before the pre-roll release point: still muted.
-        let just_before = 20.0 - PRE_ROLL - 0.01;
+        // Just before the release-lead point: still muted.
+        let just_before = 20.0 - MUTE_RELEASE_LEAD - 0.01;
         let o = evaluate(
             &list,
             &mut runtime,
@@ -1433,9 +1449,8 @@ mod tests {
         assert!(o.commands.is_empty());
         assert!(runtime.is_muted());
 
-        // Just past it: releases ahead of the cue's real end, same
-        // compensation as the entry side above.
-        let just_after = 20.0 - PRE_ROLL + 0.01;
+        // Just past it: releases ahead of the cue's real end.
+        let just_after = 20.0 - MUTE_RELEASE_LEAD + 0.01;
         let o = evaluate(
             &list,
             &mut runtime,
@@ -1451,12 +1466,12 @@ mod tests {
     }
 
     #[test]
-    fn pre_roll_dispatches_a_skip_early_but_still_targets_the_real_end() {
+    fn skip_lead_dispatches_a_skip_early_but_still_targets_the_real_end() {
         let list = sample_list(); // skip cue at [30.0, 40.0)
         let mut runtime = FilterRuntime::default();
         let now = Instant::now();
 
-        let just_after = 30.0 - PRE_ROLL + 0.01;
+        let just_after = 30.0 - SKIP_LEAD + 0.01;
         let o = evaluate(
             &list,
             &mut runtime,
@@ -1472,6 +1487,76 @@ mod tests {
         // unshifted end -- the margin only changes *when* this dispatches,
         // never *where* it lands.
         assert_eq!(o.commands, vec![FilterCommand::Seek(40.0)]);
+    }
+
+    #[test]
+    fn overlapping_skip_and_mute_cues_do_not_shadow_each_other() {
+        let list = FilterList {
+            media: vec![entry(
+                "Some Movie",
+                "",
+                vec![
+                    cue(10.0, 20.0, CueAction::Skip, "violence"),
+                    cue(12.0, 15.0, CueAction::Mute, "language"),
+                ],
+            )],
+        };
+        let mut runtime = FilterRuntime::default();
+        let o = evaluate(
+            &list,
+            &mut runtime,
+            &empty_disabled(),
+            &empty_disabled_cues(),
+            Some("Some Movie"),
+            None,
+            Some(13.0),
+            true,
+            Instant::now(),
+        );
+        assert!(o.commands.contains(&FilterCommand::Mute));
+        assert!(o.commands.contains(&FilterCommand::Seek(20.0)));
+    }
+
+    #[test]
+    fn back_to_back_mute_cues_stay_muted_without_double_toggle() {
+        let list = FilterList {
+            media: vec![entry(
+                "Some Movie",
+                "",
+                vec![
+                    cue(10.0, 20.0, CueAction::Mute, "language"),
+                    cue(20.0, 30.0, CueAction::Mute, "language"),
+                ],
+            )],
+        };
+        let mut runtime = FilterRuntime::default();
+        let now = Instant::now();
+        let o = evaluate(
+            &list,
+            &mut runtime,
+            &empty_disabled(),
+            &empty_disabled_cues(),
+            Some("Some Movie"),
+            None,
+            Some(15.0),
+            true,
+            now,
+        );
+        assert_eq!(o.commands, vec![FilterCommand::Mute]);
+
+        let o = evaluate(
+            &list,
+            &mut runtime,
+            &empty_disabled(),
+            &empty_disabled_cues(),
+            Some("Some Movie"),
+            None,
+            Some(22.0),
+            true,
+            now,
+        );
+        assert!(o.commands.is_empty());
+        assert!(runtime.is_muted());
     }
 
     #[test]

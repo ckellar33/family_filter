@@ -86,6 +86,8 @@ export interface PlaybackStatus {
   // applied while it's off).
   filter_action: string | null;
   filter_category: string | null;
+  // Whether FilterRuntime currently tracks an active auto-applied mute.
+  filter_muted: boolean;
 }
 
 export interface FilterSummary {

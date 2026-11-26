@@ -628,70 +628,74 @@ async function refreshDetail() {
   }
 }
 
-// Which (title, file, service) checkAvailableForPlayback last auto-armed --
-// so it arms each newly playing title once, and a manual "off" while that
-// same title is still playing sticks instead of being re-armed on the next
-// check (the banner is offered instead).
-let autoArmedKey: string | null = null;
+// Tracks the last (title, app, filter_match, filter_enabled) tuple we ran a
+// library lookup for, avoiding redundant IPC scans on every poll tick.
+let lastHintLookupKey: string | null = null;
 
-// Checks whether a filter in the on-device library matches whatever's
-// playing right now and, if it isn't already active, loads and arms it --
-// called from +page.svelte whenever the playing title/app or the enabled
-// state changes. Matches the playing app's exact service first, then a
-// generic (service-less) entry, the same precedence the backend's
-// `FilterList::find_entry_for_playback` applies once loaded; a same-title
-// entry tagged for a *different* service is never used, since its cue times
-// were recorded against another platform's cut. Falls back to Open
-// Controls' "tap to enable" banner only if the user turned the filter back
-// off for this title.
+// Syncs frontend filter state with backend `maybe_auto_arm` and checks
+// whether an available filter can be enabled via Open Controls' banner
+// when auto-filter is currently turned off.
 export async function checkAvailableForPlayback() {
   const p = session.playback;
   if (!p?.title) {
     filterState.availableHint = null;
+    lastHintLookupKey = null;
     return;
   }
-  // Already matched and turned on -- nothing to do.
-  if (p.filter_match && filterState.filterEnabled) {
+
+  // Mirror backend auto-arm state without invoking check_saved_filter_file
+  // (which would reset FilterRuntime).
+  if (p.filter_match && p.filter_enabled) {
+    filterState.filterEnabled = true;
     filterState.availableHint = null;
+    const lookupKey = `${p.title.trim().toLowerCase()}|${(p.app_name ?? "").toLowerCase()}|armed`;
+    if (!filterState.filterSummary || !filterState.filterSummary.path || lastHintLookupKey !== lookupKey) {
+      lastHintLookupKey = lookupKey;
+      const categories = [...new Set(p.filter_cues.map((c) => c.category))];
+      let matchedPath = filterState.filterSummary?.path ?? "";
+      try {
+        const options = await invoke<ServiceOption[]>("list_services_for_title", { title: p.title });
+        const app = p.app_name?.toLowerCase();
+        const match =
+          (app ? options.find((o) => o.service.toLowerCase() === app) : undefined) ??
+          options.find((o) => o.service.trim() === "");
+        if (match) matchedPath = match.path;
+      } catch {
+        // Best-effort path lookup
+      }
+      filterState.filterSummary = {
+        path: matchedPath,
+        media_count: filterState.filterSummary?.media_count ?? 0,
+        categories,
+        enabled: true,
+      };
+      for (const c of categories) {
+        if (!(c in filterState.categoryEnabled)) {
+          filterState.categoryEnabled[c] = true;
+        }
+      }
+    }
     return;
   }
+
+  // Filter is matched or unmatched and currently off: keep frontend mirror
+  // in sync and offer the "tap to enable" banner if a library entry exists.
+  if (p.filter_match && !p.filter_enabled && filterState.filterEnabled) {
+    filterState.filterEnabled = false;
+  }
+
+  const hintKey = `${p.title.trim().toLowerCase()}|${(p.app_name ?? "").toLowerCase()}|off`;
+  if (lastHintLookupKey === hintKey) return;
+  lastHintLookupKey = hintKey;
+
   try {
     const options = await invoke<ServiceOption[]>("list_services_for_title", { title: p.title });
     const app = p.app_name?.toLowerCase();
     const match =
       (app ? options.find((o) => o.service.toLowerCase() === app) : undefined) ??
       options.find((o) => o.service.trim() === "");
-    if (!match) {
-      filterState.availableHint = null;
-      return;
-    }
-
-    const key = `${p.title.trim().toLowerCase()}|${match.path}|${match.service.toLowerCase()}`;
-    if (autoArmedKey === key) {
-      filterState.availableHint = { ...match, title: p.title };
-      return;
-    }
-    autoArmedKey = key;
-    await autoEnable(match.path, p.title, match.service);
-    filterState.availableHint = null;
+    filterState.availableHint = match ? { ...match, title: p.title } : null;
   } catch {
-    // Best-effort -- a failed lookup just means no banner, not an error
-    // worth surfacing over Open Controls' now-playing card.
     filterState.availableHint = null;
   }
-}
-
-// Loads `path` as the active list and arms it, without opening the Filters
-// tab's detail view the way selectTile does -- this runs in the background
-// off a playback change, so it shouldn't navigate anything. A detail view
-// left open for a different file would be stale once the active list
-// changes, so that's closed.
-async function autoEnable(path: string, title: string, service: string) {
-  const detail = await invoke<FilterEntryDetail>("select_filter_tile", { path, title, service });
-  if (filterState.selectedPath && filterState.selectedPath !== path) closeDetail();
-  filterState.categoryEnabled = Object.fromEntries(detail.categories.map((c) => [c, !detail.disabled_categories.includes(c)]));
-  filterState.filterSummary = { path, media_count: 0, categories: detail.categories, enabled: true };
-  await invoke("set_filter_enabled", { enabled: true });
-  filterState.filterEnabled = true;
-  await refreshPlayback();
 }

@@ -26,7 +26,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, State};
 use tokio::sync::{Mutex, oneshot};
@@ -38,6 +38,13 @@ use crate::creation::CreationState;
 use crate::filter::{self, CueKey, FilterList, FilterRuntime};
 use crate::live_activity::{self, ActivityContent, LiveActivitySync};
 use crate::{DISPLAY_NAME, library, metadata};
+
+fn log_ts() -> String {
+    let d = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}.{:03}", d.as_secs(), d.subsec_millis())
+}
 
 #[derive(Default)]
 pub struct ControlState {
@@ -63,6 +70,24 @@ pub struct ControlState {
     /// index within that title's cues). Not persisted, same as the others.
     disabled_cues: HashSet<CueKey>,
     filter_runtime: FilterRuntime,
+    /// Whether the user currently has the TV muted manually via `control_mute`.
+    /// Coordinated with `filter_runtime` so auto-filter never double-toggles
+    /// an already-muted TV or unmutes a manual mute when a cue ends.
+    manual_muted: bool,
+    /// Timestamp of the last completed `live.refresh_position()` call, used
+    /// to compute `snapshot_age` in diagnostic logs.
+    last_refresh_at: Option<Instant>,
+    /// Most recent filter action (`("auto-muted" | "auto-skipped", category, at)`)
+    /// from `apply_filter` so `control_playback_status` can display it without
+    /// running `apply_filter` on the UI poll path.
+    last_filter_action: Option<(String, Option<String>, Instant)>,
+    /// Last `(normalized_title, normalized_service)` we scanned the library
+    /// for, so `maybe_auto_arm` never re-scans disk on every heartbeat tick.
+    last_auto_arm_lookup: Option<(String, String)>,
+    /// `(normalized_title, normalized_service)` that was already auto-armed
+    /// in this session, so a manual `set_filter_enabled(false)` stays off
+    /// while that same title continues playing.
+    auto_armed_key: Option<(String, String)>,
     /// Filter-*creation*-mode state (`crate::creation`) -- a separate draft
     /// `FilterList` being authored live from playback marks, deliberately
     /// distinct from `filter_list` above (which is what's actively muting/
@@ -71,13 +96,7 @@ pub struct ControlState {
     pub(crate) creation: CreationState,
     /// Stop half of the current session's heartbeat loop (see
     /// `spawn_heartbeat`) -- `None` until `start_control_session` first
-    /// spawns one. Nothing ever needs to send on this explicitly: dropping
-    /// it is enough to end the loop it belongs to (see `spawn_heartbeat`'s
-    /// doc), which happens for free whenever this whole struct is replaced
-    /// -- e.g. `start_control_session` reassigning `*guard = ControlState {
-    /// .. }` drops the outgoing session's `heartbeat_stop` right along with
-    /// everything else, so the old loop never has to be told to stop by
-    /// name.
+    /// spawns one.
     heartbeat_stop: Option<oneshot::Sender<()>>,
 }
 
@@ -91,15 +110,111 @@ impl ControlState {
     }
 }
 
+/// Scans the local filter library once per `(title, service)` change and
+/// automatically loads & arms a matching filter list in the backend, so
+/// auto-arming works without waiting on the webview or blocking on JS.
+async fn maybe_auto_arm(guard: &mut ControlState) {
+    let Some(live) = guard.live.as_ref() else {
+        return;
+    };
+    let playback = live.playback();
+    let Some(title) = playback.title().map(str::to_string) else {
+        return;
+    };
+    let service = playback
+        .app_bundle_id()
+        .and_then(app_display_name)
+        .map(str::to_string);
+
+    let key = (
+        filter::normalize_title(&title),
+        filter::normalize_service(service.as_deref().unwrap_or("")),
+    );
+    if guard.last_auto_arm_lookup.as_ref() == Some(&key) {
+        return;
+    }
+    guard.last_auto_arm_lookup = Some(key.clone());
+
+    let already_covered = guard.filter_list.as_ref().is_some_and(|list| {
+        list.find_entry_for_playback(&title, service.as_deref())
+            .is_some()
+    });
+    if already_covered {
+        if guard.filter_enabled {
+            guard.auto_armed_key = Some(key);
+        }
+        return;
+    }
+
+    if guard.auto_armed_key.as_ref() == Some(&key) {
+        return;
+    }
+
+    // Prefer exact service match, fall back to generic ("") across library files.
+    let mut exact_match: Option<(PathBuf, FilterList)> = None;
+    let mut generic_match: Option<(PathBuf, FilterList)> = None;
+    for path in library::list_library_paths() {
+        let Ok(list) = FilterList::load(&path) else {
+            continue;
+        };
+        if let Some(svc) = service.as_deref() {
+            if exact_match.is_none() && list.find_entry(&title, svc).is_some() {
+                exact_match = Some((path, list));
+                break;
+            }
+        }
+        if generic_match.is_none() && list.find_entry(&title, "").is_some() {
+            generic_match = Some((path, list));
+        }
+    }
+
+    let Some((path, list)) = exact_match.or(generic_match) else {
+        return;
+    };
+
+    if guard.filter_runtime.is_muted() {
+        if !guard.manual_muted {
+            eprintln!(
+                "[mute] [{}] AUTO UNMUTE (auto-arm switching list for {:?})",
+                log_ts(),
+                title
+            );
+            if let Some(live) = guard.live.as_mut() {
+                let _ = live.unmute().await;
+            }
+        }
+    }
+    guard.filter_runtime.reset();
+    guard.disabled_categories.clear();
+    guard.disabled_cues.clear();
+    guard.filter_list = Some(list);
+    guard.filter_list_path = Some(path.clone());
+    guard.filter_enabled = true;
+    guard.auto_armed_key = Some(key);
+
+    if let Err(e) = filter::save_filter_path(&path) {
+        eprintln!("[filter] failed to persist filter_path.store: {e}");
+    }
+    if let Err(e) = filter::save_filter_enabled(true) {
+        eprintln!("[filter] failed to persist filter_enabled.store: {e}");
+    }
+    eprintln!(
+        "[filter] [{}] auto-armed {:?} ({:?}) from {}",
+        log_ts(),
+        title,
+        service.as_deref().unwrap_or(""),
+        path.display()
+    );
+}
+
 /// Runs one filter-engine evaluation against the live session's current
 /// title/position and applies whatever mute/unmute/skip commands it
-/// produces. Shared by the periodic poll (`control_playback_status`) and
-/// anything that changes filter state mid-playback (toggling the mode or a
-/// category) so that effect lands right away instead of waiting for the
-/// next poll tick.
+/// produces.
 async fn apply_filter(
     guard: &mut ControlState,
 ) -> (Option<String>, Option<String>, Option<String>) {
+    maybe_auto_arm(guard).await;
+
     if !guard.filter_enabled || guard.filter_list.is_none() {
         return (None, None, None);
     }
@@ -110,17 +225,11 @@ async fn apply_filter(
     let title = playback.title().map(str::to_string);
     let service = playback.app_bundle_id().and_then(app_display_name);
     let position = playback.position_now();
-    // Cues only take effect while content is actually advancing -- see
-    // `filter::evaluate`'s `is_playing` doc. Paused/stopped/seeking/unknown
-    // all withhold new mute/skip commands (and leave any existing mute
-    // alone) until playback resumes. Uses `is_advancing` rather than a bare
-    // `playback_state() == Playing` check -- some clients leave
-    // `playbackState` stale on pause and only zero out the rate, so relying
-    // on state alone let a skip cue still dispatch a real seek to the
-    // device even while the locally displayed position had already frozen
-    // (see `PlayerSnapshot::is_advancing`'s doc for why the two can
-    // disagree).
     let is_playing = playback.is_advancing();
+    let snapshot_age_ms = guard
+        .last_refresh_at
+        .map(|t| t.elapsed().as_millis())
+        .unwrap_or(0);
 
     let outcome = filter::evaluate(
         guard.filter_list.as_ref().expect("checked above"),
@@ -137,24 +246,56 @@ async fn apply_filter(
     for cmd in &outcome.commands {
         match cmd {
             filter::FilterCommand::Mute => {
-                if let Some(live) = guard.live.as_mut() {
-                    let _ = live.mute().await;
+                if !guard.manual_muted {
+                    eprintln!(
+                        "[mute] [{}] AUTO MUTE pos={:.3?} snapshot_age={}ms cat={:?} muted_cue={:?}",
+                        log_ts(),
+                        position,
+                        snapshot_age_ms,
+                        outcome.filter_category,
+                        guard.filter_runtime.muted_cue()
+                    );
+                    if let Some(live) = guard.live.as_mut() {
+                        let _ = live.mute().await;
+                    }
                 }
             }
             filter::FilterCommand::Unmute => {
-                if let Some(live) = guard.live.as_mut() {
-                    let _ = live.unmute().await;
+                if !guard.manual_muted {
+                    eprintln!(
+                        "[mute] [{}] AUTO UNMUTE pos={:.3?} snapshot_age={}ms muted_cue={:?}",
+                        log_ts(),
+                        position,
+                        snapshot_age_ms,
+                        guard.filter_runtime.muted_cue()
+                    );
+                    if let Some(live) = guard.live.as_mut() {
+                        let _ = live.unmute().await;
+                    }
                 }
             }
-            filter::FilterCommand::Seek(position) => {
-                // MRP's absolute SeekToPlaybackPosition (LiveSession::seek),
-                // not Companion's relative `_mcc` SkipBy -- see
-                // `filter::FilterCommand::Seek`'s doc for why.
+            filter::FilterCommand::Seek(target) => {
+                eprintln!(
+                    "[filter] [{}] AUTO SKIP pos={:.3?} -> {:.3} snapshot_age={}ms cat={:?}",
+                    log_ts(),
+                    position,
+                    target,
+                    snapshot_age_ms,
+                    outcome.filter_category
+                );
                 if let Some(live) = guard.live.as_mut() {
-                    let _ = live.seek(*position).await;
+                    let _ = live.seek(*target).await;
                 }
             }
         }
+    }
+
+    if let Some(action) = outcome.filter_action {
+        guard.last_filter_action = Some((
+            action.to_string(),
+            outcome.filter_category.clone(),
+            Instant::now(),
+        ));
     }
 
     (
@@ -164,53 +305,48 @@ async fn apply_filter(
     )
 }
 
-/// How often the backend's own heartbeat (see `spawn_heartbeat`) re-runs
-/// `apply_filter` against live playback, independent of anything the
-/// frontend does. Matches the frontend's own display-poll interval
-/// (`+page.svelte`) at the time of writing, though nothing requires them to
-/// stay in lockstep now that the frontend's poll is no longer load-bearing
-/// for on-time enforcement -- see `spawn_heartbeat`'s doc.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The heartbeat refreshes the Live Activity on every Nth tick (once a
-/// second) -- its content only changes at cue boundaries or on a
-/// seek/pause, and the countdown in between is rendered by iOS itself.
+/// Refresh playback position from the Apple TV at ~1 Hz (every 10th 100ms
+/// heartbeat tick) rather than 10 Hz from the frontend poll, avoiding network
+/// jitter and mutex starvation.
+const POSITION_REFRESH_EVERY: u32 = 10;
+
+/// The heartbeat refreshes the Live Activity on every Nth tick (once a second).
 const LIVE_ACTIVITY_EVERY: u32 = 10;
 
-/// Spawns the loop that's now the sole thing actually responsible for
-/// firing mute/unmute/skip on time. Before this existed, that only ever
-/// happened as a side effect of the frontend's `setInterval` calling
-/// `control_playback_status`, which made auto-filter accuracy hostage to
-/// the webview's JS event loop -- browsers (and native webviews) routinely
-/// throttle or coalesce `setInterval` once a window loses focus or is
-/// minimized, which is exactly the situation this app exists for (the TV's
-/// playing, nobody's looking at the control app). A `tokio::time::interval`
-/// ticking on the async runtime instead has no dependency on the window
-/// being visible or focused at all.
-///
-/// The frontend's own poll keeps running unchanged for *display* purposes
-/// (title/position/cue schedule) -- calling `apply_filter` redundantly from
-/// there too is harmless, since it's idempotent against `FilterRuntime`'s
-/// tracked state (compares against what's already applied before issuing
-/// anything new), just no longer load-bearing for on-time enforcement.
-///
-/// Returns the stop half of a one-shot channel to stash in the new
-/// `ControlState::heartbeat_stop` -- see that field's doc for why nothing
-/// ever needs to send on it explicitly.
-///
-/// Every `LIVE_ACTIVITY_EVERY` ticks it also refreshes the iOS Live Activity
-/// (see `live_activity.rs`), which is what keeps the app alive in the
-/// background, and with it this loop.
 fn spawn_heartbeat(handle: ControlStateHandle, app: AppHandle) -> oneshot::Sender<()> {
     let (stop_tx, mut stop_rx) = oneshot::channel();
     tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut live_activity = LiveActivitySync::new(app);
         let mut ticks: u32 = 0;
+        let mut expected_tick = tokio::time::Instant::now();
         loop {
             tokio::select! {
-                _ = ticker.tick() => {
+                now = ticker.tick() => {
+                    let lateness = now.saturating_duration_since(expected_tick);
+                    expected_tick = now + HEARTBEAT_INTERVAL;
+
                     let mut guard = handle.lock().await;
+                    if ticks % POSITION_REFRESH_EVERY == 0 {
+                        if let Some(live) = guard.live.as_mut() {
+                            let _ = live.refresh_position().await;
+                            guard.last_refresh_at = Some(Instant::now());
+                        }
+                    }
+                    if lateness > Duration::from_millis(50) {
+                        let pos = guard.live.as_ref().and_then(|l| l.playback().position_now());
+                        let age_ms = guard.last_refresh_at.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+                        eprintln!(
+                            "[heartbeat] [{}] tick late by {}ms pos={:.3?} snapshot_age={}ms",
+                            log_ts(),
+                            lateness.as_millis(),
+                            pos,
+                            age_ms
+                        );
+                    }
                     let _ = apply_filter(&mut guard).await;
                     ticks = ticks.wrapping_add(1);
                     if ticks % LIVE_ACTIVITY_EVERY == 1 {
@@ -219,10 +355,6 @@ fn spawn_heartbeat(handle: ControlStateHandle, app: AppHandle) -> oneshot::Sende
                         live_activity.sync(content);
                     }
                 }
-                // Resolves (Ok from an explicit send, or Err from the
-                // sender simply being dropped -- either way, we don't care
-                // which) the moment this loop's owning ControlState goes
-                // away. Never fires on its own otherwise.
                 _ = &mut stop_rx => break,
             }
         }
@@ -277,15 +409,17 @@ async fn load_filter_file_inner(
     }
 
     let mut guard = handle.lock().await;
-    // Swapping in a new list invalidates any cue index the runtime was
-    // tracking against the *old* one -- if a mute is active, release it for
-    // real before resetting, rather than just forgetting about it.
-    if guard.filter_runtime.is_muted() {
+    if guard.filter_runtime.is_muted() && !guard.manual_muted {
+        eprintln!(
+            "[mute] [{}] AUTO UNMUTE (loading new filter file)",
+            log_ts()
+        );
         if let Some(live) = guard.live.as_mut() {
             let _ = live.unmute().await;
         }
     }
     guard.filter_runtime.reset();
+    guard.last_filter_action = None;
     guard.disabled_categories.clear();
     guard.disabled_cues.clear();
     guard.filter_list = Some(list);
@@ -391,11 +525,27 @@ pub async fn set_filter_enabled(
         // Land any cue that's already due right away rather than waiting up
         // to a second for the next poll tick.
         let _ = apply_filter(&mut guard).await;
-    } else if guard.filter_runtime.is_muted() {
-        if let Some(live) = guard.live.as_mut() {
-            live.unmute().await.map_err(|e| describe(&e))?;
+    } else {
+        if let Some(live) = guard.live.as_ref() {
+            let p = live.playback();
+            if let Some(t) = p.title() {
+                let svc = p.app_bundle_id().and_then(app_display_name).unwrap_or("");
+                guard.auto_armed_key =
+                    Some((filter::normalize_title(t), filter::normalize_service(svc)));
+            }
         }
-        guard.filter_runtime.reset();
+        if guard.filter_runtime.is_muted() {
+            if !guard.manual_muted {
+                eprintln!(
+                    "[mute] [{}] AUTO UNMUTE (set_filter_enabled(false))",
+                    log_ts()
+                );
+                if let Some(live) = guard.live.as_mut() {
+                    live.unmute().await.map_err(|e| describe(&e))?;
+                }
+            }
+            guard.filter_runtime.reset();
+        }
     }
     Ok(())
 }
@@ -900,12 +1050,14 @@ pub async fn delete_filter_file(
     {
         let mut guard = state.lock().await;
         if guard.filter_list_path.as_deref() == Some(path_buf.as_path()) {
-            if guard.filter_runtime.is_muted() {
+            if guard.filter_runtime.is_muted() && !guard.manual_muted {
+                eprintln!("[mute] [{}] AUTO UNMUTE (delete_filter_file)", log_ts());
                 if let Some(live) = guard.live.as_mut() {
                     let _ = live.unmute().await;
                 }
             }
             guard.filter_runtime.reset();
+            guard.last_filter_action = None;
             guard.disabled_categories.clear();
             guard.disabled_cues.clear();
             guard.filter_list = None;
@@ -1084,19 +1236,65 @@ pub async fn start_control_session(
 #[tauri::command]
 pub async fn control_mute(state: State<'_, ControlStateHandle>) -> Result<(), String> {
     let mut guard = state.lock().await;
-    let live = guard.live.as_mut().ok_or_else(|| {
-        "No live transport paired (pair MRP or AirPlay to enable mute/unmute)".to_string()
-    })?;
-    live.mute().await.map_err(|e| describe(&e))
+    if guard.live.is_none() {
+        return Err(
+            "No live transport paired (pair MRP or AirPlay to enable mute/unmute)".to_string(),
+        );
+    }
+    let pos = guard
+        .live
+        .as_ref()
+        .and_then(|l| l.playback().position_now());
+    eprintln!(
+        "[mute] [{}] MANUAL MUTE pos={:.3?} already_auto_muted={}",
+        log_ts(),
+        pos,
+        guard.filter_runtime.is_muted()
+    );
+    let already_auto_muted = guard.filter_runtime.is_muted();
+    let was_manual_muted = guard.manual_muted;
+    guard.manual_muted = true;
+    if !was_manual_muted && !already_auto_muted {
+        if let Some(live) = guard.live.as_mut() {
+            if let Err(e) = live.mute().await {
+                guard.manual_muted = false;
+                return Err(describe(&e));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn control_unmute(state: State<'_, ControlStateHandle>) -> Result<(), String> {
     let mut guard = state.lock().await;
-    let live = guard.live.as_mut().ok_or_else(|| {
-        "No live transport paired (pair MRP or AirPlay to enable mute/unmute)".to_string()
-    })?;
-    live.unmute().await.map_err(|e| describe(&e))
+    if guard.live.is_none() {
+        return Err(
+            "No live transport paired (pair MRP or AirPlay to enable mute/unmute)".to_string(),
+        );
+    }
+    let pos = guard
+        .live
+        .as_ref()
+        .and_then(|l| l.playback().position_now());
+    eprintln!(
+        "[mute] [{}] MANUAL UNMUTE pos={:.3?} active_auto_muted={}",
+        log_ts(),
+        pos,
+        guard.filter_runtime.is_muted()
+    );
+    let auto_muted = guard.filter_runtime.is_muted();
+    let was_manual_muted = guard.manual_muted;
+    guard.manual_muted = false;
+    if was_manual_muted && !auto_muted {
+        if let Some(live) = guard.live.as_mut() {
+            if let Err(e) = live.unmute().await {
+                guard.manual_muted = true;
+                return Err(describe(&e));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Jump straight to an absolute position via MRP's `SeekToPlaybackPosition`
@@ -1252,13 +1450,13 @@ pub struct PlaybackStatus {
     /// the full schedule (with times) rather than just the one currently
     /// firing.
     pub filter_cues: Vec<CueStatus>,
-    /// Set for one poll when this tick's evaluation just fired a mute or
-    /// skip -- e.g. "auto-muted" / "auto-skipped" -- for a one-shot UI hint.
-    /// Unlike `filter_match`/`filter_cues`, only ever set while the master
-    /// toggle is on (nothing is actually applied while it's off).
+    /// Set when the heartbeat's evaluation recently fired a mute or skip
+    /// -- e.g. "auto-muted" / "auto-skipped" -- for a short-lived UI hint.
     pub filter_action: Option<String>,
     /// The category of the cue behind `filter_action`, when set.
     pub filter_category: Option<String>,
+    /// Whether `FilterRuntime` currently tracks an active auto-applied mute.
+    pub filter_muted: bool,
 }
 
 /// Best-effort bundle-id -> friendly-name table for the apps most likely to
@@ -1377,29 +1575,17 @@ fn live_activity_content(guard: &ControlState) -> Option<ActivityContent> {
     })
 }
 
-/// One snapshot of the current now-playing state, for the frontend to poll
-/// on an interval (currently 250ms, see +page.svelte). Returns `Ok(None)` rather than an
-/// error when there's no live transport -- that's an expected, steady
-/// state (MRP/AirPlay weren't paired), not a failure.
-///
-/// Actively re-requests the current item's metadata on every call rather
-/// than extrapolating locally between occasional refreshes, so a skip, or
-/// a pause/seek from the physical remote, shows up on the caller's *next*
-/// poll automatically -- no manual "refresh now" action needed to stay in
-/// sync, at the cost of one extra request per poll interval against the
-/// device.
+/// One snapshot of the current now-playing state, for the frontend to poll.
+/// Reads the cached snapshot maintained by the backend heartbeat with zero
+/// network calls so UI polling never starves or queues behind the heartbeat.
 #[tauri::command]
 pub async fn control_playback_status(
     state: State<'_, ControlStateHandle>,
 ) -> Result<Option<PlaybackStatus>, String> {
-    let mut guard = state.lock().await;
-    let Some(live) = guard.live.as_mut() else {
+    let guard = state.lock().await;
+    let Some(live) = guard.live.as_ref() else {
         return Ok(None);
     };
-
-    // Best-effort: an occasional refresh failure shouldn't hide the
-    // still-good extrapolated position below.
-    let _ = live.refresh_position().await;
 
     let playback = live.playback();
     let title = playback.title().map(str::to_string);
@@ -1415,10 +1601,6 @@ pub async fn control_playback_status(
         .and_then(app_display_name)
         .map(str::to_string);
 
-    // Looked up independently of the master enabled toggle -- unlike
-    // `apply_filter` below, this is a preview ("what would happen"), not an
-    // application of it, so it stays populated even while auto-filter mode
-    // is off.
     let matched_entry = guard.filter_list.as_ref().and_then(|list| {
         title
             .as_deref()
@@ -1429,13 +1611,14 @@ pub async fn control_playback_status(
         .map(|entry| cue_statuses(&guard, entry))
         .unwrap_or_default();
 
-    // Runs after the position refresh above so it's evaluating against the
-    // freshest possible position, and before returning so a mute/skip it
-    // decides on shows up in this same response rather than a poll late.
-    // Its own `filter_match` is redundant with the one above (same lookup,
-    // just gated on `filter_enabled` too) so it's discarded here.
     let filter_enabled = guard.filter_enabled;
-    let (_, filter_action, filter_category) = apply_filter(&mut guard).await;
+    let filter_muted = guard.filter_runtime.is_muted();
+    let (filter_action, filter_category) = match guard.last_filter_action.as_ref() {
+        Some((action, cat, at)) if at.elapsed() <= Duration::from_millis(1200) => {
+            (Some(action.clone()), cat.clone())
+        }
+        _ => (None, None),
+    };
 
     Ok(Some(PlaybackStatus {
         title,
@@ -1452,5 +1635,6 @@ pub async fn control_playback_status(
         filter_enabled,
         filter_action,
         filter_category,
+        filter_muted,
     }))
 }

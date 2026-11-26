@@ -136,18 +136,21 @@
   // Polls now-playing status every 100ms while a control session is open
   // and a live (MRP/AirPlay) transport is available -- kept here (rather
   // than per-tab) so title/position keep advancing in the background even
-  // while looking at Select Filter or Create Filter. Was 1s, then 250ms;
-  // narrowed further to shrink the window between a cue boundary actually
-  // passing and this app noticing it (see filter::PRE_ROLL for the other
-  // half of that budget) -- trades some extra Companion/MRP chatter for
-  // tighter, lower-variance trigger timing and fresher displayed position.
+  // while looking at Select Filter or Create Filter. Uses an in-flight guard
+  // so slow calls never stack up behind each other; on the backend,
+  // `control_playback_status` reads the cached snapshot with zero network I/O.
   $effect(() => {
     if (session.page !== "control" || !session.hasLive) return;
+    let inFlight = false;
     const id = setInterval(async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         await refreshPlayback();
       } catch (e) {
         session.controlError = String(e);
+      } finally {
+        inFlight = false;
       }
     }, 100);
     return () => clearInterval(id);
@@ -167,15 +170,15 @@
     return () => clearInterval(id);
   });
 
-  // Re-checks whether a filter is available for whatever's playing now
-  // (auto-armed once per title, else Open Controls' "tap to enable"
-  // banner) whenever the title, the app
-  // it's playing in, or the enabled state changes -- kept here rather than
-  // in OpenControlsPage so it keeps working even while looking at a
-  // different tab, same reasoning as the playback poll above.
+  // Syncs frontend filter state & Open Controls' "tap to enable" banner
+  // whenever the playing title, app, backend auto-arm state, or enabled
+  // state changes -- backend `maybe_auto_arm` handles loading & arming
+  // directly without waiting on the webview.
   $effect(() => {
     session.playback?.title;
     session.playback?.app_name;
+    session.playback?.filter_match;
+    session.playback?.filter_enabled;
     filterState.filterEnabled;
     if (session.page === "control") {
       checkAvailableForPlayback();
