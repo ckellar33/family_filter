@@ -3,6 +3,7 @@ import AVFoundation
 import Foundation
 import SwiftRs
 import Tauri
+import UIKit
 import WidgetKit
 
 /// Mirrors the Rust side's `ActivityContent` (src-tauri/src/live_activity.rs).
@@ -109,6 +110,8 @@ final class BackgroundKeepAlive {
     /// phone call) ends.
     private var wanted = false
     private var observers: [NSObjectProtocol] = []
+    /// Secondary keep-alive timer on the main runloop (common mode).
+    private var keepAliveTimer: Timer?
 
     init() {
         let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1)!
@@ -134,18 +137,46 @@ final class BackgroundKeepAlive {
         ) { [weak self] _ in
             self?.restartIfWanted()
         })
+        observers.append(center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.restartIfWanted()
+        })
+        observers.append(center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.restartIfWanted()
+        })
+
     }
 
     deinit {
         observers.forEach(NotificationCenter.default.removeObserver)
+        keepAliveTimer?.invalidate()
     }
 
     func start() {
         wanted = true
+        if keepAliveTimer == nil {
+            // Secondary keep-alive: fires every 30s on the main runloop
+            // (common mode so it fires even when the phone is locked). The
+            // audio is the primary keep-alive; the timer is insurance.
+            let timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
+                // No-op; the mere existence of a repeating timer keeps the
+                // process alive on the runloop.
+            }
+            RunLoop.current.add(timer, forMode: .common)
+            keepAliveTimer = timer
+        }
         guard !engine.isRunning else { return }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, options: [.mixWithOthers])
+            try session.setCategory(
+                .playback,
+                options: []
+            )
             try session.setActive(true)
             try engine.start()
             player.scheduleBuffer(buffer, at: nil, options: .loops)
@@ -157,6 +188,8 @@ final class BackgroundKeepAlive {
 
     func stop() {
         wanted = false
+        keepAliveTimer?.invalidate()
+        keepAliveTimer = nil
         guard engine.isRunning else { return }
         player.stop()
         engine.stop()
@@ -167,7 +200,19 @@ final class BackgroundKeepAlive {
         guard wanted else { return }
         player.stop()
         engine.stop()
-        start()
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(
+                .playback,
+                options: []
+            )
+            try session.setActive(true)
+            try engine.start()
+            player.scheduleBuffer(buffer, at: nil, options: .loops)
+            player.play()
+        } catch {
+            NSLog("[live-activity] keep-alive restart failed: \(error)")
+        }
     }
 }
 
