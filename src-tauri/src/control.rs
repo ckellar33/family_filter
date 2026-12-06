@@ -74,9 +74,6 @@ pub struct ControlState {
     /// Coordinated with `filter_runtime` so auto-filter never double-toggles
     /// an already-muted TV or unmutes a manual mute when a cue ends.
     manual_muted: bool,
-    /// Timestamp of the last completed `live.refresh_position()` call, used
-    /// to compute `snapshot_age` in diagnostic logs.
-    last_refresh_at: Option<Instant>,
     /// Most recent filter action (`("auto-muted" | "auto-skipped", category, at)`)
     /// from `apply_filter` so `control_playback_status` can display it without
     /// running `apply_filter` on the UI poll path.
@@ -226,9 +223,12 @@ async fn apply_filter(
     let service = playback.app_bundle_id().and_then(app_display_name);
     let position = playback.position_now();
     let is_playing = playback.is_advancing();
-    let snapshot_age_ms = guard
-        .last_refresh_at
-        .map(|t| t.elapsed().as_millis())
+    // How stale the position data this tick's decision extrapolates from --
+    // the anchor's age, not the last refresh request's age, so a device that
+    // stops answering shows up here even though requests keep going out.
+    let snapshot_age_ms = playback
+        .position_anchor_age()
+        .map(|d| d.as_millis())
         .unwrap_or(0);
 
     let outcome = filter::evaluate(
@@ -309,7 +309,11 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Refresh playback position from the Apple TV at ~1 Hz (every 10th 100ms
 /// heartbeat tick) rather than 10 Hz from the frontend poll, avoiding network
-/// jitter and mutex starvation.
+/// jitter and mutex starvation. Sent fire-and-forget (`request_position_
+/// refresh`): the MRP reader applies the response into the playback state
+/// the moment it arrives, so the tick never blocks on the round-trip --
+/// awaiting it here froze the whole filter-evaluation loop for however long
+/// the device took to answer, making cues fire late by exactly that much.
 const POSITION_REFRESH_EVERY: u32 = 10;
 
 /// The heartbeat refreshes the Live Activity on every Nth tick (once a second).
@@ -331,14 +335,18 @@ fn spawn_heartbeat(handle: ControlStateHandle, app: AppHandle) -> oneshot::Sende
 
                     let mut guard = handle.lock().await;
                     if ticks % POSITION_REFRESH_EVERY == 0 {
-                        if let Some(live) = guard.live.as_mut() {
-                            let _ = live.refresh_position().await;
-                            guard.last_refresh_at = Some(Instant::now());
+                        if let Some(live) = guard.live.as_ref() {
+                            let _ = live.request_position_refresh();
                         }
                     }
                     if lateness > Duration::from_millis(50) {
                         let pos = guard.live.as_ref().and_then(|l| l.playback().position_now());
-                        let age_ms = guard.last_refresh_at.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+                        let age_ms = guard
+                            .live
+                            .as_ref()
+                            .and_then(|l| l.playback().position_anchor_age())
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0);
                         eprintln!(
                             "[heartbeat] [{}] tick late by {}ms pos={:.3?} snapshot_age={}ms",
                             log_ts(),
