@@ -48,23 +48,30 @@ class LiveActivityPlugin: Plugin {
         let status = try invoke.parseArgs(UpdateArgs.self).status
         keepAlive.start()
         publishToWidgets(status)
-        enqueue {
-            let content = ActivityContent(
-                state: status,
-                staleDate: Date().addingTimeInterval(Self.staleAfter)
-            )
-            if let activity = Activity<FamilyFilterActivityAttributes>.activities.first {
-                await activity.update(content)
-            } else if ActivityAuthorizationInfo().areActivitiesEnabled {
-                do {
-                    _ = try Activity.request(
-                        attributes: FamilyFilterActivityAttributes(),
-                        content: content
-                    )
-                } catch {
-                    // Expected when the app isn't in the foreground (an
-                    // ActivityKit rule); the next update retries.
-                    NSLog("[live-activity] request failed: \(error)")
+        // Every ActivityKit reference below sits behind a runtime check: this
+        // Swift package compiles at deployment target iOS 15.0 (swift-rs takes
+        // the target from the Rust triple, not Package.swift), while
+        // Activity.request is iOS 16.2+. The app ships at minimumSystemVersion
+        // 27.0, so the implicit else is unreachable -- it exists to compile.
+        if #available(iOS 16.2, *) {
+            enqueue {
+                let content = ActivityContent(
+                    state: status,
+                    staleDate: Date().addingTimeInterval(Self.staleAfter)
+                )
+                if let activity = Activity<FamilyFilterActivityAttributes>.activities.first {
+                    await activity.update(content)
+                } else if ActivityAuthorizationInfo().areActivitiesEnabled {
+                    do {
+                        _ = try Activity.request(
+                            attributes: FamilyFilterActivityAttributes(),
+                            content: content
+                        )
+                    } catch {
+                        // Expected when the app isn't in the foreground (an
+                        // ActivityKit rule); the next update retries.
+                        NSLog("[live-activity] request failed: \(error)")
+                    }
                 }
             }
         }
@@ -74,9 +81,12 @@ class LiveActivityPlugin: Plugin {
     @objc public func end(_ invoke: Invoke) {
         keepAlive.stop()
         publishToWidgets(.idle)
-        enqueue {
-            for activity in Activity<FamilyFilterActivityAttributes>.activities {
-                await activity.end(nil, dismissalPolicy: .immediate)
+        // See the availability note in `update` above.
+        if #available(iOS 16.2, *) {
+            enqueue {
+                for activity in Activity<FamilyFilterActivityAttributes>.activities {
+                    await activity.end(nil, dismissalPolicy: .immediate)
+                }
             }
         }
         invoke.resolve()

@@ -36,6 +36,9 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_live_activity::init())
+        // Hides WKWebView's iOS 26 top scroll-edge effect -- the gradient band
+        // across the top of the screen on physical devices. No-ops elsewhere.
+        .plugin(tauri_plugin_ios_edge_effect::init())
         .manage::<PairingStateHandle>(std::sync::Arc::new(std::sync::Mutex::new(
             PairingState::default(),
         )))

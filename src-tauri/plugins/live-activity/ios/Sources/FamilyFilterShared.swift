@@ -69,6 +69,12 @@ public struct FamilyFilterStatus: Codable, Hashable {
     )
 }
 
+// ActivityKit is iOS 16.1+, and this Swift package is compiled at deployment
+// target iOS 15.0 -- swift-rs derives the target from the *Rust* triple (which
+// carries no iOS version) rather than from Package.swift. The app itself ships
+// at bundle.iOS.minimumSystemVersion 27.0, so this attribute is a compile-time
+// formality that lets the plugin's runtime checks below stay honest.
+@available(iOS 16.1, *)
 public struct FamilyFilterActivityAttributes: ActivityAttributes {
     public typealias ContentState = FamilyFilterStatus
 

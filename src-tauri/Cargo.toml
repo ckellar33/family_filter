@@ -30,6 +30,13 @@ tauri-plugin-dialog = "2"
 # In-repo plugin: iOS Live Activity + widget data + background keep-alive
 # (see plugins/live-activity and src/live_activity.rs).
 tauri-plugin-live-activity = { path = "plugins/live-activity" }
+# In-repo plugin: hides WKWebView's iOS 26 top scroll-edge effect, the gradient
+# across the top of the screen on physical devices (see
+# plugins/tauri-plugin-ios-edge-effect and
+# docs/white-gradient-top-ios-device.md). A plain dependency rather than an
+# iOS-only one, matching live-activity: the crate is itself a no-op off iOS, so
+# desktop `cargo check` still covers it.
+tauri-plugin-ios-edge-effect = { path = "plugins/tauri-plugin-ios-edge-effect" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1.0.99"

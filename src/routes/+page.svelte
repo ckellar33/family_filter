@@ -45,6 +45,12 @@
   let splashDone = $state(false);
   const showSplash = $derived(launching || !splashDone);
 
+  // NOTE: the native status-bar overlay that used to be driven from here is
+  // gone. The band at the top of the screen turned out to be WKWebView's iOS 26
+  // top scroll-edge effect, which tauri-plugin-ios-edge-effect now suppresses
+  // natively -- see src-tauri/plugins/tauri-plugin-ios-edge-effect and
+  // docs/white-gradient-top-ios-device.md.
+
   // Runs Pair-Verify + bootstraps the control session for saved device
   // `id`, then (on success) brings in the other two modules' post-session
   // setup, and -- unlike the launch-time auto-connect effect below -- jumps

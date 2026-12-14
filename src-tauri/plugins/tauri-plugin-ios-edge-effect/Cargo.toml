@@ -1,0 +1,14 @@
+[package]
+name = "tauri-plugin-ios-edge-effect"
+version = "0.1.0"
+description = "iOS-only: suppresses WKWebView's iOS 26 top scroll-edge effect"
+edition = "2024"
+# Required by tauri-plugin's build script, which links the Swift package in
+# ios/ under this name.
+links = "tauri-plugin-ios-edge-effect"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
