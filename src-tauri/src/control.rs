@@ -78,9 +78,15 @@ pub struct ControlState {
     /// from `apply_filter` so `control_playback_status` can display it without
     /// running `apply_filter` on the UI poll path.
     last_filter_action: Option<(String, Option<String>, Instant)>,
-    /// Last `(normalized_title, normalized_service)` we scanned the library
-    /// for, so `maybe_auto_arm` never re-scans disk on every heartbeat tick.
-    last_auto_arm_lookup: Option<(String, String)>,
+    /// Last library scan `maybe_auto_arm` performed, as
+    /// `((normalized_title, normalized_service), library generation)`. The
+    /// scan is skipped while the same title keeps playing *and* the library
+    /// hasn't changed since -- the generation (bumped by
+    /// `library::register_filter_path`/`unregister_filter_path`) invalidates
+    /// a cached scan when a filter arrives or leaves mid-session, so a title
+    /// scanned before its filter was downloaded gets re-scanned without an
+    /// app restart.
+    last_auto_arm_lookup: Option<((String, String), u64)>,
     /// `(normalized_title, normalized_service)` that was already auto-armed
     /// in this session, so a manual `set_filter_enabled(false)` stays off
     /// while that same title continues playing.
@@ -127,10 +133,15 @@ async fn maybe_auto_arm(guard: &mut ControlState) {
         filter::normalize_title(&title),
         filter::normalize_service(service.as_deref().unwrap_or("")),
     );
-    if guard.last_auto_arm_lookup.as_ref() == Some(&key) {
+    let generation = library::generation();
+    if guard
+        .last_auto_arm_lookup
+        .as_ref()
+        .is_some_and(|((t, s), g)| *t == key.0 && *s == key.1 && *g == generation)
+    {
         return;
     }
-    guard.last_auto_arm_lookup = Some(key.clone());
+    guard.last_auto_arm_lookup = Some((key.clone(), generation));
 
     let already_covered = guard.filter_list.as_ref().is_some_and(|list| {
         list.find_entry_for_playback(&title, service.as_deref())

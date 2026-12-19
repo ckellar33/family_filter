@@ -324,6 +324,31 @@ pub(crate) fn normalize_title(t: &str) -> String {
         .to_lowercase()
 }
 
+/// Lookup key for deciding whether a playback title and a stored entry
+/// refer to the same movie: [`normalize_title`] plus dropping one leading
+/// article ("the "/"a "/"an "). Streaming services, metadata sources and
+/// human memory routinely disagree about leading articles ("The Man with
+/// the Bag" vs "Man with the Bag"), and an exact-match-only lookup makes a
+/// filter silently never arm over that one word. Deliberately *not* folded
+/// into `normalize_title` itself: that one is the storage/dedupe identity
+/// (the DB's `normalized_title` uniqueness key, tile-grid dedupe, online
+/// row grouping), and changing it under existing rows would split the
+/// publish-time upsert from what's already in the database. Stripped from
+/// *both* sides of a comparison, and only at the front -- an article
+/// elsewhere in the title ("Man with the Bag") is part of the name.
+fn match_key(t: &str) -> String {
+    let n = normalize_title(t);
+    for article in ["the ", "a ", "an "] {
+        if let Some(rest) = n.strip_prefix(article) {
+            let rest = rest.trim_start();
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    n
+}
+
 /// Same normalization as `normalize_title`, kept as its own function (rather
 /// than reusing that one under a generic name) so call sites read clearly
 /// about which field they're normalizing.
@@ -488,17 +513,20 @@ impl FilterList {
         Ok(list)
     }
 
-    /// Exact (title, service) lookup -- `service` is normalized the same
+    /// (title, service) lookup -- `service` is normalized the same
     /// way stored entries are, so callers can pass a raw display name
     /// (e.g. straight from `control::app_display_name`) without
     /// normalizing it themselves first. Pass `""` to look up the generic
-    /// (service-unspecified) entry specifically.
+    /// (service-unspecified) entry specifically. Titles are compared
+    /// through `match_key`, so a leading article missing on either side
+    /// ("The Man with the Bag" vs "Man with the Bag") still finds the
+    /// entry.
     pub fn find_entry(&self, title: &str, service: &str) -> Option<&MediaEntry> {
-        let t = normalize_title(title);
+        let t = match_key(title);
         let s = normalize_service(service);
         self.media
             .iter()
-            .find(|e| normalize_title(&e.title) == t && normalize_service(&e.service) == s)
+            .find(|e| match_key(&e.title) == t && normalize_service(&e.service) == s)
     }
 
     /// The entry to actually apply for `title` currently playing on
@@ -527,11 +555,13 @@ impl FilterList {
     /// what the Select Filter service picker (after tapping a title's
     /// poster) and the "a filter is available" auto-detect check both
     /// enumerate. Includes the generic (`service == ""`) entry, if any.
+    /// Same `match_key` title comparison as `find_entry`, so a leading
+    /// article difference still enumerates the entry's variants.
     pub fn entries_for_title(&self, title: &str) -> Vec<&MediaEntry> {
-        let t = normalize_title(title);
+        let t = match_key(title);
         self.media
             .iter()
-            .filter(|e| normalize_title(&e.title) == t)
+            .filter(|e| match_key(&e.title) == t)
             .collect()
     }
 
@@ -957,12 +987,7 @@ pub fn evaluate(
         return outcome;
     };
 
-    let mute_found = entry.mute_cue_at(
-        pos,
-        disabled_categories,
-        disabled_cues,
-        runtime.muted_cue,
-    );
+    let mute_found = entry.mute_cue_at(pos, disabled_categories, disabled_cues, runtime.muted_cue);
     let skip_found = entry.skip_cue_at(pos, disabled_categories, disabled_cues);
 
     // Paused (or stopped/seeking/unknown) -- don't apply, re-apply, or
@@ -1244,6 +1269,49 @@ mod tests {
         };
         let found = list.find_entry_for_playback("Spider-Man™: Far From Home", Some("Disney+"));
         assert!(found.is_some());
+    }
+
+    #[test]
+    fn match_key_drops_one_leading_article() {
+        assert_eq!(match_key("The Man with the Bag"), "man with the bag");
+        assert_eq!(match_key("  THE Man with the Bag "), "man with the bag");
+        assert_eq!(match_key("A Beautiful Mind"), "beautiful mind");
+        assert_eq!(match_key("An Example"), "example");
+        // Titles without a leading article are unchanged.
+        assert_eq!(match_key("Man with the Bag"), "man with the bag");
+        // Only the front of the title: an article elsewhere is part of
+        // the name ("man with bag" != "man with the bag").
+        assert_eq!(match_key("The Man with Bag"), "man with bag");
+        // A title that is nothing but an article has nothing left to key
+        // on once stripped, so it keeps itself.
+        assert_eq!(match_key("The"), "the");
+    }
+
+    #[test]
+    fn find_entry_for_playback_tolerates_a_missing_leading_article() {
+        // The live title carries the leading "The" the stored entry lacks
+        // -- the mismatch that kept "The Man with the Bag" from ever
+        // auto-arming against a "Man with the Bag" entry.
+        let list = FilterList {
+            media: vec![entry("Man with the Bag", "Apple TV", vec![])],
+        };
+        assert!(
+            list.find_entry_for_playback("The Man with the Bag", Some("Apple TV"))
+                .is_some()
+        );
+        // ...and the reverse direction: entry has "The", playback lacks it.
+        let list = FilterList {
+            media: vec![entry("The Man with the Bag", "Apple TV", vec![])],
+        };
+        assert!(
+            list.find_entry_for_playback("Man with the Bag", Some("Apple TV"))
+                .is_some()
+        );
+        // A genuinely different title still doesn't match.
+        assert!(
+            list.find_entry_for_playback("Bag Man", Some("Apple TV"))
+                .is_none()
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -121,6 +122,19 @@ pub fn fresh_local_path(suggested_name: &str) -> Result<PathBuf> {
 
 const FILTER_LIBRARY_STORE: &str = "filter_library.store";
 
+/// Process-wide counter of library mutations, bumped by every
+/// `register_filter_path`/`unregister_filter_path` that actually changes the
+/// stored path list. `control::maybe_auto_arm` caches its last library scan
+/// keyed on `(title, service)` plus this generation, so a title that was
+/// scanned *before* a matching filter arrived gets re-scanned once the
+/// library changes -- without a restart of the app.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Current value of [`GENERATION`]; see that constant for who consumes it.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
+
 /// Adds `path` to the library if it isn't already present (paths are
 /// compared as given -- same-file-different-spelling duplicates, e.g. via a
 /// symlink, aren't detected, but that's no worse than `filter_path.store`'s
@@ -133,6 +147,7 @@ pub fn register_filter_path(path: &Path) -> Result<()> {
     if !paths.iter().any(|p| p == path) {
         paths.push(path.to_path_buf());
         save(&paths)?;
+        GENERATION.fetch_add(1, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -149,6 +164,7 @@ pub fn unregister_filter_path(path: &Path) -> Result<()> {
     paths.retain(|p| p != path);
     if paths.len() != before {
         save(&paths)?;
+        GENERATION.fetch_add(1, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -195,6 +211,25 @@ mod tests {
 
     fn reset() {
         let _ = fs::remove_file(FILTER_LIBRARY_STORE);
+    }
+
+    #[test]
+    fn generation_advances_only_when_the_library_actually_changes() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset();
+        let before = generation();
+        register_filter_path(Path::new("gen.json")).unwrap();
+        assert_eq!(generation(), before + 1);
+        // Re-registering the same path is a no-op: no bump, so an auto-arm
+        // scan for an unchanged library is still cached.
+        register_filter_path(Path::new("gen.json")).unwrap();
+        assert_eq!(generation(), before + 1);
+        unregister_filter_path(Path::new("gen.json")).unwrap();
+        assert_eq!(generation(), before + 2);
+        // Unregistering an unknown path changes nothing.
+        unregister_filter_path(Path::new("missing.json")).unwrap();
+        assert_eq!(generation(), before + 2);
+        reset();
     }
 
     #[test]
